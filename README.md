@@ -108,6 +108,23 @@ python3 fetch_clickup.py --output tasks.json
 python3 sync_projects.py --input tasks.json
 ```
 
+### HubSpot → TimeCamp Synchronization
+
+The fetcher only reads from HubSpot. Set `HUBSPOT_ACCESS_TOKEN`,
+`HUBSPOT_OBJECT_TYPE` (for example `deals` or a custom object type ID such as
+`2-12345678`), and `TIMECAMP_TASK_ID`. With only these three settings, every
+record becomes a TimeCamp task below the `TIMECAMP_TASK_ID` task and its
+HubSpot owner is assigned by email. Optional settings filter pipelines,
+archive tasks in selected stages, assign users from more properties, and copy
+properties to custom fields.
+
+```bash
+python3 fetch_hubspot.py && python3 sync_projects.py
+```
+
+See [`docs/hubspot.md`](docs/hubspot.md) for all settings, the required
+private app scopes, and scheduled polling.
+
 ### Harvest ↔ TimeCamp Synchronization
 
 ```bash

@@ -1,6 +1,7 @@
 import argparse
 import os
 import json
+import sys
 from datetime import datetime
 from pathlib import Path
 from time import perf_counter
@@ -46,6 +47,8 @@ TIMECAMP_MANDATORY_TAG_CACHE_FILE = os.getenv(
 )
 
 DEFAULT_TASKS_FILE = "tasks.json"
+ALWAYS_MANAGED_EXTERNAL_ID_PREFIXES = ("sync_", "clickup_")
+SOURCE_SCOPED_EXTERNAL_ID_PREFIXES = ("hubspot_",)
 DEFAULT_HIERARCHY_PREVIEW_LIMIT = 50
 TASK_PROGRESS_LOG_INTERVAL = 100
 DEFAULT_SYNC_ACTIONS = {
@@ -558,6 +561,21 @@ def get_source_external_task_id(task):
 
     return f"sync_{task_id}"
 
+def get_managed_external_id_prefixes(source_external_ids):
+    """Return external ID prefixes whose TimeCamp tasks this sync manages.
+
+    Managed tasks that are missing from the source are archived. Prefixes in
+    SOURCE_SCOPED_EXTERNAL_ID_PREFIXES are managed only when the source data
+    contains that prefix, so syncing one source never archives the tasks of
+    another source in the same TimeCamp account.
+    """
+    prefixes = list(ALWAYS_MANAGED_EXTERNAL_ID_PREFIXES)
+    for prefix in SOURCE_SCOPED_EXTERNAL_ID_PREFIXES:
+        if any(external_id.startswith(prefix) for external_id in source_external_ids):
+            prefixes.append(prefix)
+    return tuple(prefixes)
+
+
 def load_tasks_from_json(filename=DEFAULT_TASKS_FILE):
     """Load hierarchical tasks from JSON file"""
     try:
@@ -635,12 +653,16 @@ def sync_hierarchical_tasks_to_timecamp(
         for task in azure_tasks
     }
     
+    managed_external_id_prefixes = get_managed_external_id_prefixes(
+        source_external_ids
+    )
+
     # Create mapping of existing TimeCamp tasks by external_task_id
     timecamp_tasks_map = {}
     for entry in timecamp_entries:
         external_id = entry.get('external_task_id')
         if external_id and (
-            external_id.startswith(('sync_', 'clickup_'))
+            external_id.startswith(managed_external_id_prefixes)
             or external_id in source_external_ids
         ):
             current_entry = timecamp_tasks_map.get(external_id)
@@ -1274,7 +1296,19 @@ def parse_args(argv=None):
     return parser.parse_args(argv)
 
 
+def make_output_unicode_safe():
+    """Keep logging task names the console encoding cannot show.
+
+    On Windows a redirected log uses the ANSI code page, so printing a source
+    task name with an emoji or arrow would otherwise stop the sync midway.
+    """
+    for stream in (sys.stdout, sys.stderr):
+        if callable(getattr(stream, "reconfigure", None)):
+            stream.reconfigure(errors="backslashreplace")
+
+
 def main(argv=None):
+    make_output_unicode_safe()
     args = parse_args(argv)
 
     print(f"Starting hierarchical task sync to TimeCamp at {datetime.now()}")

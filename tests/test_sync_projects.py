@@ -409,6 +409,7 @@ class SyncProjectsCliTest(unittest.TestCase):
             patch.object(sync_projects, "TIMECAMP_TASK_ID", None),
             patch.object(sync_projects, "load_tasks_from_json", return_value=[source_task]),
             patch.object(sync_projects, "TimeCampClient", return_value=client),
+            redirect_stdout(io.StringIO()),
         ):
             sync_projects.sync_hierarchical_tasks_to_timecamp(
                 {"tasks"},
@@ -691,6 +692,94 @@ class SyncProjectsCliTest(unittest.TestCase):
         )
         self.assertIn("- Archive candidates: 1", output.getvalue())
         self.assertIn("- Archived: 1 obsolete tasks", output.getvalue())
+
+    def test_hubspot_tasks_are_archived_only_by_a_hubspot_sync(self):
+        class FakeClient:
+            def __init__(self):
+                self.archived_task_ids = []
+                self.restored_task_ids = []
+
+            def get_tasks(self, include_archived=False):
+                return [
+                    {
+                        "task_id": 301,
+                        "external_task_id": "hubspot_501",
+                        "name": "Active project",
+                        "archived": 0,
+                    },
+                    {
+                        "task_id": 302,
+                        "external_task_id": "hubspot_502",
+                        "name": "Project moved to Finished",
+                        "archived": 0,
+                    },
+                    {
+                        "task_id": 303,
+                        "external_task_id": "hubspot_503",
+                        "name": "Project moved back from Cancelled",
+                        "archived": 1,
+                    },
+                ]
+
+            def get_api_metrics_snapshot(self):
+                return {"counts": {}, "seconds": {}}
+
+            def archive_task(self, task_id):
+                self.archived_task_ids.append(task_id)
+
+            def restore_task(self, task_id):
+                self.restored_task_ids.append(task_id)
+
+        def run_sync(source_tasks):
+            client = FakeClient()
+            with (
+                patch.object(sync_projects, "TIMECAMP_API_TOKEN", "token"),
+                patch.object(sync_projects, "TIMECAMP_TASK_ID", None),
+                patch.object(
+                    sync_projects,
+                    "load_tasks_from_json",
+                    return_value=source_tasks,
+                ),
+                patch.object(sync_projects, "TimeCampClient", return_value=client),
+            ):
+                with redirect_stdout(io.StringIO()):
+                    sync_projects.sync_hierarchical_tasks_to_timecamp(
+                        {"archive"},
+                        "tasks.json",
+                        False,
+                    )
+            return client
+
+        hubspot_client = run_sync(
+            [
+                {
+                    "task_id": "hubspot_501",
+                    "external_task_id": "hubspot_501",
+                    "parent_id": 0,
+                    "name": "Active project",
+                },
+                {
+                    "task_id": "hubspot_503",
+                    "external_task_id": "hubspot_503",
+                    "parent_id": 0,
+                    "name": "Project moved back from Cancelled",
+                },
+            ]
+        )
+        self.assertEqual(hubspot_client.archived_task_ids, [302])
+        self.assertEqual(hubspot_client.restored_task_ids, [303])
+
+        other_source_client = run_sync(
+            [
+                {
+                    "task_id": "clickup_1",
+                    "external_task_id": "clickup_1",
+                    "parent_id": 0,
+                    "name": "ClickUp project",
+                }
+            ]
+        )
+        self.assertEqual(other_source_client.archived_task_ids, [])
 
     def test_returning_source_task_is_not_restored_without_archive_action(self):
         class FakeClient:
@@ -1266,6 +1355,24 @@ class SyncProjectsCliTest(unittest.TestCase):
 
         self.assertEqual(client.task_tag_calls, [])
         self.assertIn("API calls during task loop: total=1; POST internal/v3/projects=1", output.getvalue())
+
+
+class OutputEncodingTest(unittest.TestCase):
+    def test_unencodable_task_names_do_not_stop_logging(self):
+        buffer = io.BytesIO()
+        stream = io.TextIOWrapper(buffer, encoding="cp1250", newline="\n")
+        with (
+            patch.object(sync_projects.sys, "stdout", stream),
+            patch.object(sync_projects.sys, "stderr", stream),
+        ):
+            sync_projects.make_output_unicode_safe()
+            print("Creating top-level task: Launch \u2192 \U0001f680")
+            stream.flush()
+
+        self.assertEqual(
+            buffer.getvalue().decode("cp1250"),
+            "Creating top-level task: Launch \\u2192 \\U0001f680\n",
+        )
 
 
 if __name__ == "__main__":
