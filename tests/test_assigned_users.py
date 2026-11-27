@@ -1,9 +1,37 @@
+import io
 import unittest
+from contextlib import redirect_stdout
 
-from src.assigned_users import AssignedUserSyncResult, sync_users_to_task
+from src.assigned_users import (
+    AssignedUserSyncResult,
+    build_assigned_user_sync_result,
+    sync_users_to_task,
+)
 
 
 class AssignedUsersTest(unittest.TestCase):
+    def test_missing_user_is_reported_once_with_task_count(self):
+        class FakeClient:
+            def get_users(self):
+                return [{"user_id": 1, "email": "known@example.com"}]
+
+        missing = {"email": "missing@example.com", "username": "Missing User"}
+        tasks = [
+            {"assigned_users": {"7": missing, "8": {"email": "known@example.com"}}},
+            {"assigned_users": {"7": missing}},
+            {"assigned_users": {"7": missing}},
+        ]
+
+        with redirect_stdout(io.StringIO()) as output:
+            result = build_assigned_user_sync_result(FakeClient(), tasks)
+
+        self.assertEqual(result.users_by_email, {"known@example.com": 1})
+        self.assertEqual(
+            output.getvalue(),
+            "Warning: TimeCamp user not found for email=missing@example.com, "
+            "username=missing user (skipped on 3 task(s))\n",
+        )
+
     def test_strict_sync_unassigns_direct_users_missing_from_source(self):
         calls = []
 

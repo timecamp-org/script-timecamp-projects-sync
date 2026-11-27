@@ -168,8 +168,8 @@ class HubSpotFetcherTest(unittest.TestCase):
                     },
                     "description": (
                         "HubSpot properties:\n"
-                        "Record ID: 501\n"
-                        "Project URL: https://example.com/projects/abc"
+                        "hs_object_id: 501\n"
+                        "project_url: https://example.com/projects/abc"
                     ),
                 },
                 {
@@ -178,7 +178,7 @@ class HubSpotFetcherTest(unittest.TestCase):
                     "external_task_id": "hubspot_504",
                     "parent_id": 0,
                     "custom_fields": {"101": "504"},
-                    "description": "HubSpot properties:\nRecord ID: 504",
+                    "description": "HubSpot properties:\nhs_object_id: 504",
                 },
             ],
         )

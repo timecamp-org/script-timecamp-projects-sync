@@ -16,13 +16,35 @@ All changes are made in TimeCamp.
 | Name property | Task name, updated when it changes |
 | Owner and other user properties | Users assigned to the task, matched by email |
 | Selected properties | Custom field values, updated on every sync |
-| Selected properties | Task note, written when the task is created |
+| Selected properties | Task note, updated when it changes |
 | Record in an archived stage, outside the selected pipelines, or deleted | Archived task |
 | Record back in an active stage | Restored task |
 
 The record ID (`hs_object_id`) is part of the external ID, so the same TimeCamp
-task is found on every run. Reports can join on it by removing the `hubspot_`
-prefix, or by copying `hs_object_id` to a custom field.
+task is found on every run.
+
+## Reporting
+
+For reports built on the public TimeCamp API, such as a BI tool joining
+TimeCamp time with HubSpot records:
+
+- `GET /tasks` returns `external_task_id`. Removing the `hubspot_` prefix gives
+  the HubSpot record ID. This is the recommended join key.
+- `GET /entries` returns `task_note` with every time entry. With
+  `HUBSPOT_DESCRIPTION_PROPERTIES` set, the note holds one
+  `property_name: value` line per property, for example:
+
+  ```text
+  HubSpot properties:
+  hs_object_id: 12345678901
+  project_url: https://example.com/projects/abc
+  ```
+
+  Lines use internal property names, so renaming a property label in HubSpot
+  does not change the note. A property that becomes empty is removed from
+  the note on the next sync.
+
+Custom field values are not returned by these public endpoints.
 
 ## Settings
 
@@ -40,7 +62,7 @@ the `TIMECAMP_TASK_ID` task and its HubSpot owner is assigned to it.
 | `HUBSPOT_ARCHIVED_STAGE_IDS` | none | Comma-separated stage IDs whose records are archived in TimeCamp |
 | `HUBSPOT_USER_PROPERTIES` | `hubspot_owner_id` | Comma-separated user properties to assign; set empty to skip users |
 | `HUBSPOT_CUSTOM_FIELDS` | none | `property:template_id` pairs copied to TimeCamp custom fields |
-| `HUBSPOT_DESCRIPTION_PROPERTIES` | none | Properties written to the note of a new task |
+| `HUBSPOT_DESCRIPTION_PROPERTIES` | none | Properties written to the task note, updated when they change |
 | `HUBSPOT_PIPELINE_PROPERTY` | `pipeline` for deals, else `hs_pipeline` | Only for objects with other property names |
 | `HUBSPOT_STAGE_PROPERTY` | `dealstage` for deals, else `hs_pipeline_stage` | Only for objects with other property names |
 
@@ -69,7 +91,9 @@ TIMECAMP_TASK_ID=<TimeCamp task ID>
 TIMECAMP_STRICT_USER_SYNC=true
 ```
 
-Create the two TimeCamp custom fields first and use their template IDs. The
+Create the two TimeCamp custom fields first (type text, for tasks) and use
+their template IDs. The `GET /v3/custom-fields/template/list` TimeCamp API
+endpoint lists all templates with their IDs. The
 custom object type ID is shown in the HubSpot URL of the object's records page
 (`/objects/2-12345678/`).
 
@@ -146,8 +170,8 @@ and temporary server errors are retried up to five times.
 
 ## Limits
 
-- The task note is written only when the task is created. Use custom fields
-  for values that change.
+- The integration owns the task note when `HUBSPOT_DESCRIPTION_PROPERTIES` is
+  set: manual edits of the note are overwritten by the next sync.
 - When a custom field property becomes empty in HubSpot, TimeCamp keeps the
   last value.
 - Changing `TIMECAMP_TASK_ID` later does not move tasks that already exist.

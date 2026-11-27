@@ -8,6 +8,8 @@ from typing import Any, Callable, Dict, Iterable, List, Optional
 import requests
 from dotenv import load_dotenv
 
+from src.console import make_output_unicode_safe
+
 load_dotenv(override=True)
 
 
@@ -253,7 +255,7 @@ class HubSpotFetcher:
                     "display property; set HUBSPOT_NAME_PROPERTY in .env"
                 )
 
-        property_labels = self._validated_property_labels()
+        self._validate_properties()
 
         print(f"Fetching HubSpot {self.object_type} records...")
         records = self.client.get_records(
@@ -285,7 +287,7 @@ class HubSpotFetcher:
                 skipped_archived_stage += 1
                 continue
             tasks.append(
-                self._to_timecamp_task(record, owners_by_id, property_labels)
+                self._to_timecamp_task(record, owners_by_id)
             )
 
         if self.pipeline_ids:
@@ -309,31 +311,27 @@ class HubSpotFetcher:
         ]
         return list(dict.fromkeys(item for item in properties if item))
 
-    def _validated_property_labels(self) -> Dict[str, str]:
-        """Fail fast on misspelled property names and return their labels."""
+    def _validate_properties(self) -> None:
+        """Fail fast on misspelled property names."""
         definitions = self.client.get_properties(self.object_type)
-        labels = {
-            str(definition.get("name")): str(
-                definition.get("label") or definition.get("name")
-            )
+        existing = {
+            str(definition.get("name"))
             for definition in definitions
             if definition.get("name")
         }
         missing = [
-            name for name in self._requested_properties() if name not in labels
+            name for name in self._requested_properties() if name not in existing
         ]
         if missing:
             raise ValueError(
                 f"HubSpot {self.object_type} has no properties named: "
                 f"{', '.join(missing)}"
             )
-        return labels
 
     def _to_timecamp_task(
         self,
         record: Dict[str, Any],
         owners_by_id: Dict[str, Dict[str, Any]],
-        property_labels: Dict[str, str],
     ) -> Dict[str, Any]:
         record_id = str(record["id"])
         properties = record.get("properties") or {}
@@ -367,7 +365,6 @@ class HubSpotFetcher:
         description = build_description(
             properties,
             self.description_properties,
-            property_labels,
         )
         if description:
             task["description"] = description
@@ -458,10 +455,14 @@ def build_assigned_users(
 def build_description(
     properties: Dict[str, Any],
     description_properties: Iterable[str],
-    property_labels: Dict[str, str],
 ) -> str:
+    """Return the task note: one "property_name: value" line per property.
+
+    Internal property names are used instead of labels, so the note stays
+    machine-readable when a property is renamed in HubSpot.
+    """
     lines = [
-        f"{property_labels.get(name, name)}: {str(properties[name]).strip()}"
+        f"{name}: {str(properties[name]).strip()}"
         for name in description_properties
         if str(properties.get(name) or "").strip()
     ]
@@ -514,6 +515,7 @@ def parse_args() -> argparse.Namespace:
 
 
 def main() -> None:
+    make_output_unicode_safe()
     args = parse_args()
     print("Starting HubSpot fetch...")
     print(f"Started at: {datetime.now()}")

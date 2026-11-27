@@ -13,6 +13,7 @@ from typing import Any, Dict, Iterable, List
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from fetch_hubspot import HubSpotApiError, HubSpotClient
+from src.console import make_output_unicode_safe
 
 
 def describe_account(client: Any, object_types: Iterable[str]) -> List[str]:
@@ -103,6 +104,7 @@ def main() -> None:
     from dotenv import load_dotenv
 
     load_dotenv(override=True)
+    make_output_unicode_safe()
     args = parse_args()
     token = os.getenv("HUBSPOT_ACCESS_TOKEN", "").strip()
     if not token:

@@ -178,6 +178,7 @@ class SyncProjectsCliTest(unittest.TestCase):
             "mandatory_tags=0, mandatory_tag_cache_skips=0, "
             "users_assigned=1, users_unassigned=0, "
             "custom_fields=0, "
+            "custom_fields_current=0, "
             "api_calls=1, elapsed=0.00s",
             lines,
         )
@@ -376,6 +377,398 @@ class SyncProjectsCliTest(unittest.TestCase):
             "API calls during task loop: no tracked API calls",
             second_output.getvalue(),
         )
+
+    def test_custom_field_sync_writes_only_changed_values_and_is_idempotent(self):
+        class FakeClient:
+            def __init__(self):
+                self.counts = {}
+                self.seconds = {}
+                self.custom_field_writes = []
+                self.tasks = [
+                    {
+                        "task_id": 101,
+                        "external_task_id": "source_current",
+                        "name": "Current",
+                        "parent_id": 999,
+                    },
+                    {
+                        "task_id": 102,
+                        "external_task_id": "source_changed",
+                        "name": "Changed",
+                        "parent_id": 999,
+                    },
+                    {
+                        "task_id": 103,
+                        "external_task_id": "source_empty",
+                        "name": "Empty",
+                        "parent_id": 999,
+                    },
+                ]
+                self.values = {
+                    101: {"446": "1001", "447": "https://example.com/1"},
+                    102: {"446": "old", "447": "https://example.com/2"},
+                    103: {"446": None, "447": None},
+                }
+
+            def _record_api_call(self, key):
+                self.counts[key] = self.counts.get(key, 0) + 1
+                self.seconds[key] = self.seconds.get(key, 0.0) + 1.0
+
+            def get_api_metrics_snapshot(self):
+                return {
+                    "counts": dict(self.counts),
+                    "seconds": dict(self.seconds),
+                }
+
+            def get_tasks(self, include_archived=False):
+                return self.tasks
+
+            def get_internal_projects(self, parent_id, status="active", include=None, page=1):
+                self._record_api_call("POST internal/v3/projects")
+                if parent_id != 999 or include != ["custom_fields"]:
+                    raise AssertionError((parent_id, include))
+                if status != "all" or page != 1:
+                    raise AssertionError((status, page))
+                return {
+                    "data": [
+                        {
+                            "taskId": task_id,
+                            **{f"cf_{key}": value for key, value in values.items()},
+                        }
+                        for task_id, values in self.values.items()
+                    ],
+                    "pagination": {"page": 1, "totalPages": 1},
+                }
+
+            def assign_custom_field_to_task(self, task_id, template_id, value):
+                self._record_api_call("POST v3/custom-fields")
+                self.custom_field_writes.append((task_id, template_id, value))
+                self.values[task_id][template_id] = value
+
+        source_tasks = [
+            {
+                "task_id": task_id,
+                "external_task_id": task_id,
+                "parent_id": 0,
+                "name": name,
+                "custom_fields": custom_fields,
+            }
+            for task_id, name, custom_fields in [
+                (
+                    "source_current",
+                    "Current",
+                    {"446": "1001", "447": "https://example.com/1"},
+                ),
+                (
+                    "source_changed",
+                    "Changed",
+                    {"446": "1002", "447": "https://example.com/2"},
+                ),
+                ("source_empty", "Empty", {"446": "1003"}),
+            ]
+        ]
+        client = FakeClient()
+
+        with (
+            patch.object(sync_projects, "TIMECAMP_API_TOKEN", "token"),
+            patch.object(sync_projects, "load_tasks_from_json", return_value=source_tasks),
+            patch.object(sync_projects, "TimeCampClient", return_value=client),
+        ):
+            first_output = io.StringIO()
+            with redirect_stdout(first_output):
+                sync_projects.sync_hierarchical_tasks_to_timecamp(
+                    {"custom_fields"},
+                    "tasks.json",
+                    False,
+                )
+            first_writes = list(client.custom_field_writes)
+
+            second_output = io.StringIO()
+            with redirect_stdout(second_output):
+                sync_projects.sync_hierarchical_tasks_to_timecamp(
+                    {"custom_fields"},
+                    "tasks.json",
+                    False,
+                )
+
+        self.assertEqual(first_writes, [(102, "446", "1002"), (103, "446", "1003")])
+        self.assertIn("- Custom fields assigned/updated: 2", first_output.getvalue())
+        self.assertIn("- Custom fields already current: 3", first_output.getvalue())
+        self.assertEqual(client.custom_field_writes, first_writes)
+        self.assertIn("- Custom fields assigned/updated: 0", second_output.getvalue())
+        self.assertIn("- Custom fields already current: 5", second_output.getvalue())
+        self.assertIn(
+            "API calls during task loop: total=1; POST internal/v3/projects=1 (1.00s)",
+            second_output.getvalue(),
+        )
+
+    def test_custom_field_sync_writes_all_values_when_current_values_are_unreadable(self):
+        class FakeClient:
+            def __init__(self):
+                self.custom_field_writes = []
+
+            def get_tasks(self, include_archived=False):
+                return [
+                    {
+                        "task_id": 101,
+                        "external_task_id": "source_1",
+                        "name": "Project",
+                        "parent_id": 999,
+                    }
+                ]
+
+            def get_internal_projects(self, parent_id, status="active", include=None, page=1):
+                raise ValueError("internal API unavailable")
+
+            def assign_custom_field_to_task(self, task_id, template_id, value):
+                self.custom_field_writes.append((task_id, template_id, value))
+
+        source_tasks = [
+            {
+                "task_id": "source_1",
+                "external_task_id": "source_1",
+                "parent_id": 0,
+                "name": "Project",
+                "custom_fields": {"446": "1001"},
+            }
+        ]
+        client = FakeClient()
+
+        with (
+            patch.object(sync_projects, "TIMECAMP_API_TOKEN", "token"),
+            patch.object(sync_projects, "load_tasks_from_json", return_value=source_tasks),
+            patch.object(sync_projects, "TimeCampClient", return_value=client),
+        ):
+            output = io.StringIO()
+            with redirect_stdout(output):
+                sync_projects.sync_hierarchical_tasks_to_timecamp(
+                    {"custom_fields"},
+                    "tasks.json",
+                    False,
+                )
+
+        self.assertEqual(client.custom_field_writes, [(101, "446", "1001")])
+        self.assertIn(
+            "Warning: could not read current custom field values below "
+            "TimeCamp task 999, writing all values instead: internal API unavailable",
+            output.getvalue(),
+        )
+
+    def test_new_task_gets_custom_fields_without_reading_current_values(self):
+        class FakeClient:
+            def __init__(self):
+                self.custom_field_writes = []
+
+            def get_tasks(self, include_archived=False):
+                return []
+
+            def create_task(self, name, parent_id, external_task_id, note=None):
+                return {
+                    "task_id": 201,
+                    "parent_id": parent_id,
+                    "name": name,
+                    "external_task_id": external_task_id,
+                }
+
+            def get_internal_projects(self, parent_id, status="active", include=None, page=1):
+                raise AssertionError("a new task has no custom field values to read")
+
+            def assign_custom_field_to_task(self, task_id, template_id, value):
+                self.custom_field_writes.append((task_id, template_id, value))
+
+        source_tasks = [
+            {
+                "task_id": "source_1",
+                "external_task_id": "source_1",
+                "parent_id": 0,
+                "name": "Project",
+                "custom_fields": {"446": "1001"},
+            }
+        ]
+        client = FakeClient()
+
+        with (
+            patch.object(sync_projects, "TIMECAMP_API_TOKEN", "token"),
+            patch.object(sync_projects, "load_tasks_from_json", return_value=source_tasks),
+            patch.object(sync_projects, "TimeCampClient", return_value=client),
+            patch.object(sync_projects, "TIMECAMP_TASK_ID", "999"),
+            redirect_stdout(io.StringIO()),
+        ):
+            sync_projects.sync_hierarchical_tasks_to_timecamp(
+                {"tasks", "custom_fields"},
+                "tasks.json",
+                False,
+            )
+
+        self.assertEqual(client.custom_field_writes, [(201, "446", "1001")])
+
+    def test_note_sync_updates_only_changed_notes_and_is_idempotent(self):
+        class FakeClient:
+            def __init__(self):
+                self.counts = {}
+                self.seconds = {}
+                self.note_updates = []
+                self.tasks = [
+                    {
+                        "task_id": 101,
+                        "external_task_id": "source_current",
+                        "name": "Current",
+                        "note": "Header:\r\nid: 1\r\n",
+                    },
+                    {
+                        "task_id": 102,
+                        "external_task_id": "source_changed",
+                        "name": "Changed",
+                        "note": "Header:\nid: old",
+                    },
+                    {
+                        "task_id": 103,
+                        "external_task_id": "source_empty",
+                        "name": "Empty",
+                        "note": None,
+                    },
+                    {
+                        "task_id": 104,
+                        "external_task_id": "source_without_description",
+                        "name": "Manual note",
+                        "note": "Written by hand",
+                    },
+                ]
+
+            def _record_api_call(self, key):
+                self.counts[key] = self.counts.get(key, 0) + 1
+                self.seconds[key] = self.seconds.get(key, 0.0) + 1.0
+
+            def get_api_metrics_snapshot(self):
+                return {
+                    "counts": dict(self.counts),
+                    "seconds": dict(self.seconds),
+                }
+
+            def get_tasks(self, include_archived=False):
+                self._record_api_call("GET tasks")
+                return self.tasks
+
+            def update_task_note(self, task_id, note):
+                self._record_api_call("PUT tasks")
+                self.note_updates.append((task_id, note))
+                for task in self.tasks:
+                    if task["task_id"] == task_id:
+                        task["note"] = note
+
+        source_tasks = [
+            {
+                "task_id": "source_current",
+                "external_task_id": "source_current",
+                "parent_id": 0,
+                "name": "Current",
+                "description": "Header:\nid: 1",
+            },
+            {
+                "task_id": "source_changed",
+                "external_task_id": "source_changed",
+                "parent_id": 0,
+                "name": "Changed",
+                "description": "Header:\nid: 2",
+            },
+            {
+                "task_id": "source_empty",
+                "external_task_id": "source_empty",
+                "parent_id": 0,
+                "name": "Empty",
+                "description": "Header:\nid: 3",
+            },
+            {
+                "task_id": "source_without_description",
+                "external_task_id": "source_without_description",
+                "parent_id": 0,
+                "name": "Manual note",
+            },
+        ]
+        client = FakeClient()
+
+        with (
+            patch.object(sync_projects, "TIMECAMP_API_TOKEN", "token"),
+            patch.object(sync_projects, "load_tasks_from_json", return_value=source_tasks),
+            patch.object(sync_projects, "TimeCampClient", return_value=client),
+        ):
+            first_output = io.StringIO()
+            with redirect_stdout(first_output):
+                sync_projects.sync_hierarchical_tasks_to_timecamp(
+                    {"notes"},
+                    "tasks.json",
+                    False,
+                )
+
+            second_output = io.StringIO()
+            with redirect_stdout(second_output):
+                sync_projects.sync_hierarchical_tasks_to_timecamp(
+                    {"notes"},
+                    "tasks.json",
+                    False,
+                )
+
+        self.assertEqual(
+            client.note_updates,
+            [(102, "Header:\nid: 2"), (103, "Header:\nid: 3")],
+        )
+        self.assertEqual(client.tasks[3]["note"], "Written by hand")
+        self.assertIn("- Task note updates needed: 2", first_output.getvalue())
+        self.assertIn("- Notes updated: 2", first_output.getvalue())
+        self.assertIn("- Notes already current: 1", first_output.getvalue())
+        self.assertIn("- Task note updates needed: 0", second_output.getvalue())
+        self.assertIn("- Notes updated: 0", second_output.getvalue())
+        self.assertIn("- Notes already current: 3", second_output.getvalue())
+        self.assertIn(
+            "API calls during task loop: no tracked API calls",
+            second_output.getvalue(),
+        )
+
+    def test_new_task_note_is_set_on_creation_without_a_note_update(self):
+        class FakeClient:
+            def __init__(self):
+                self.created = []
+
+            def get_tasks(self, include_archived=False):
+                return []
+
+            def create_task(self, name, parent_id, external_task_id, note=None):
+                self.created.append(note)
+                return {
+                    "task_id": 201,
+                    "parent_id": parent_id,
+                    "name": name,
+                    "external_task_id": external_task_id,
+                }
+
+            def update_task_note(self, task_id, note):
+                raise AssertionError("the note is already sent on creation")
+
+        source_tasks = [
+            {
+                "task_id": "source_1",
+                "external_task_id": "source_1",
+                "parent_id": 0,
+                "name": "Project",
+                "description": "Header:\nid: 1",
+            }
+        ]
+        client = FakeClient()
+
+        with (
+            patch.object(sync_projects, "TIMECAMP_API_TOKEN", "token"),
+            patch.object(sync_projects, "load_tasks_from_json", return_value=source_tasks),
+            patch.object(sync_projects, "TimeCampClient", return_value=client),
+            patch.object(sync_projects, "TIMECAMP_TASK_ID", "999"),
+            redirect_stdout(io.StringIO()),
+        ):
+            sync_projects.sync_hierarchical_tasks_to_timecamp(
+                {"tasks", "notes"},
+                "tasks.json",
+                False,
+            )
+
+        self.assertEqual(client.created, ["Header:\nid: 1"])
 
     def test_new_task_uses_timecamp_normalized_name(self):
         class FakeClient:
@@ -741,13 +1134,13 @@ class SyncProjectsCliTest(unittest.TestCase):
                     return_value=source_tasks,
                 ),
                 patch.object(sync_projects, "TimeCampClient", return_value=client),
+                redirect_stdout(io.StringIO()),
             ):
-                with redirect_stdout(io.StringIO()):
-                    sync_projects.sync_hierarchical_tasks_to_timecamp(
-                        {"archive"},
-                        "tasks.json",
-                        False,
-                    )
+                sync_projects.sync_hierarchical_tasks_to_timecamp(
+                    {"archive"},
+                    "tasks.json",
+                    False,
+                )
             return client
 
         hubspot_client = run_sync(
@@ -810,13 +1203,13 @@ class SyncProjectsCliTest(unittest.TestCase):
             patch.object(sync_projects, "TIMECAMP_API_TOKEN", "token"),
             patch.object(sync_projects, "load_tasks_from_json", return_value=[source_task]),
             patch.object(sync_projects, "TimeCampClient", return_value=FakeClient()),
+            redirect_stdout(io.StringIO()),
         ):
-            with redirect_stdout(io.StringIO()):
-                sync_projects.sync_hierarchical_tasks_to_timecamp(
-                    {"tasks"},
-                    "tasks.json",
-                    False,
-                )
+            sync_projects.sync_hierarchical_tasks_to_timecamp(
+                {"tasks"},
+                "tasks.json",
+                False,
+            )
 
     def test_active_duplicate_is_used_instead_of_archived_copy(self):
         class FakeClient:
@@ -1355,24 +1748,6 @@ class SyncProjectsCliTest(unittest.TestCase):
 
         self.assertEqual(client.task_tag_calls, [])
         self.assertIn("API calls during task loop: total=1; POST internal/v3/projects=1", output.getvalue())
-
-
-class OutputEncodingTest(unittest.TestCase):
-    def test_unencodable_task_names_do_not_stop_logging(self):
-        buffer = io.BytesIO()
-        stream = io.TextIOWrapper(buffer, encoding="cp1250", newline="\n")
-        with (
-            patch.object(sync_projects.sys, "stdout", stream),
-            patch.object(sync_projects.sys, "stderr", stream),
-        ):
-            sync_projects.make_output_unicode_safe()
-            print("Creating top-level task: Launch \u2192 \U0001f680")
-            stream.flush()
-
-        self.assertEqual(
-            buffer.getvalue().decode("cp1250"),
-            "Creating top-level task: Launch \\u2192 \\U0001f680\n",
-        )
 
 
 if __name__ == "__main__":

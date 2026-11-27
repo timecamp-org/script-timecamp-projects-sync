@@ -232,6 +232,16 @@ class TimeCampClient:
             },
         )
 
+    def update_task_note(self, task_id: Any, note: str) -> Any:
+        return self._request(
+            "PUT",
+            "tasks",
+            json={
+                "task_id": task_id,
+                "note": str(note),
+            },
+        )
+
     def update_task_estimate(
         self,
         task_id: Any,

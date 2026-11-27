@@ -243,6 +243,24 @@ class TimeCampClientTest(unittest.TestCase):
             ],
         )
 
+    def test_update_task_note_sends_only_task_id_and_note(self):
+        calls = []
+
+        class FakeClient(TimeCampClient):
+            def __init__(self):
+                pass
+
+            def _request(self, method, endpoint, json=None, params=None):
+                calls.append((method, endpoint, json))
+                return {}
+
+        FakeClient().update_task_note(456, "Header:\nid: 1")
+
+        self.assertEqual(
+            calls,
+            [("PUT", "tasks", {"task_id": 456, "note": "Header:\nid: 1"})],
+        )
+
     def test_update_task_name_sends_only_task_id_and_changed_name(self):
         calls = []
 
