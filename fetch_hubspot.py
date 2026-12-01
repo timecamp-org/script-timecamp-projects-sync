@@ -2,8 +2,10 @@ import argparse
 import json
 import os
 import time
+from dataclasses import dataclass
 from datetime import datetime
 from typing import Any, Callable, Dict, Iterable, List, Optional
+from urllib.parse import urlparse
 
 import requests
 from dotenv import load_dotenv
@@ -45,6 +47,37 @@ CUSTOM_OBJECT_DEFAULTS = {
     "pipeline": "hs_pipeline",
     "stage": "hs_pipeline_stage",
 }
+
+
+def url_id(value: str) -> str:
+    """Return the last path segment of a URL, e.g. a task ID from its link.
+
+    "https://app.example.com/t/abc123?x=1" becomes "abc123". A value that is
+    not an http(s) URL is returned unchanged.
+    """
+    parsed = urlparse(value)
+    if parsed.scheme not in ("http", "https") or not parsed.netloc:
+        return value
+    segments = [segment for segment in parsed.path.split("/") if segment]
+    return segments[-1] if segments else value
+
+
+CUSTOM_FIELD_TRANSFORMS: Dict[str, Callable[[str], str]] = {
+    "url_id": url_id,
+}
+
+
+@dataclass(frozen=True)
+class CustomFieldMapping:
+    property_name: str
+    template_id: str
+    transform: Optional[str] = None
+
+    def value(self, properties: Dict[str, Any]) -> str:
+        value = str(properties.get(self.property_name) or "").strip()
+        if value and self.transform:
+            value = CUSTOM_FIELD_TRANSFORMS[self.transform](value).strip()
+        return value
 
 
 class HubSpotApiError(RuntimeError):
@@ -233,6 +266,8 @@ class HubSpotFetcher:
         self.description_properties = env_list(
             "HUBSPOT_DESCRIPTION_PROPERTIES"
         )
+        # Filled from HubSpot property definitions before records are read.
+        self.property_labels: Dict[str, str] = {}
         # sync_projects.py creates the tasks below this TimeCamp task and
         # archives only within its subtree. Without it HubSpot tasks would be
         # created at the top level of the account.
@@ -306,16 +341,21 @@ class HubSpotFetcher:
             self.pipeline_property,
             self.stage_property,
             *self.user_properties,
-            *self.custom_fields,
+            *(mapping.property_name for mapping in self.custom_fields),
             *self.description_properties,
         ]
         return list(dict.fromkeys(item for item in properties if item))
 
     def _validate_properties(self) -> None:
-        """Fail fast on misspelled property names."""
+        """Fail fast on misspelled property names and load their labels."""
         definitions = self.client.get_properties(self.object_type)
         existing = {
             str(definition.get("name"))
+            for definition in definitions
+            if definition.get("name")
+        }
+        self.property_labels = {
+            str(definition["name"]): str(definition.get("label") or "").strip()
             for definition in definitions
             if definition.get("name")
         }
@@ -355,9 +395,9 @@ class HubSpotFetcher:
             task["assigned_users"] = assigned_users
 
         custom_fields = {
-            template_id: str(properties[property_name]).strip()
-            for property_name, template_id in self.custom_fields.items()
-            if str(properties.get(property_name) or "").strip()
+            mapping.template_id: value
+            for mapping in self.custom_fields
+            if (value := mapping.value(properties))
         }
         if custom_fields:
             task["custom_fields"] = custom_fields
@@ -365,6 +405,7 @@ class HubSpotFetcher:
         description = build_description(
             properties,
             self.description_properties,
+            self.property_labels,
         )
         if description:
             task["description"] = description
@@ -455,14 +496,16 @@ def build_assigned_users(
 def build_description(
     properties: Dict[str, Any],
     description_properties: Iterable[str],
+    labels: Optional[Dict[str, str]] = None,
 ) -> str:
-    """Return the task note: one "property_name: value" line per property.
+    """Return the task note: one "Label: value" line per property.
 
-    Internal property names are used instead of labels, so the note stays
-    machine-readable when a property is renamed in HubSpot.
+    The label is the property name shown in HubSpot. The internal property
+    name is used when a property has no label.
     """
+    labels = labels or {}
     lines = [
-        f"{name}: {str(properties[name]).strip()}"
+        f"{labels.get(name) or name}: {str(properties[name]).strip()}"
         for name in description_properties
         if str(properties.get(name) or "").strip()
     ]
@@ -471,23 +514,42 @@ def build_description(
     return "HubSpot properties:\n" + "\n".join(lines)
 
 
-def parse_custom_field_mapping(raw_value: str) -> Dict[str, str]:
-    """Parse "property:template_id,property2:template_id2"."""
-    mapping: Dict[str, str] = {}
+def parse_custom_field_mapping(raw_value: str) -> List[CustomFieldMapping]:
+    """Parse "property:template_id,property2:template_id2:transform".
+
+    The optional transform, such as url_id, changes the value before it is
+    written. One property can fill several custom fields.
+    """
+    mappings: List[CustomFieldMapping] = []
+    template_ids = set()
     for item in raw_value.split(","):
         item = item.strip()
         if not item:
             continue
-        property_name, separator, template_id = item.partition(":")
-        property_name = property_name.strip()
-        template_id = template_id.strip()
-        if not separator or not property_name or not template_id.isdigit():
+        parts = [part.strip() for part in item.split(":")]
+        if (
+            len(parts) not in (2, 3)
+            or not parts[0]
+            or not parts[1].isdigit()
+        ):
             raise ValueError(
                 "HUBSPOT_CUSTOM_FIELDS items must look like "
-                f"hubspot_property:timecamp_template_id, got {item!r}"
+                "hubspot_property:timecamp_template_id[:transform], "
+                f"got {item!r}"
             )
-        mapping[property_name] = template_id
-    return mapping
+        transform = parts[2] if len(parts) == 3 else None
+        if transform is not None and transform not in CUSTOM_FIELD_TRANSFORMS:
+            raise ValueError(
+                f"Unknown HUBSPOT_CUSTOM_FIELDS transform {transform!r} in "
+                f"{item!r}; available: {', '.join(CUSTOM_FIELD_TRANSFORMS)}"
+            )
+        if parts[1] in template_ids:
+            raise ValueError(
+                f"HUBSPOT_CUSTOM_FIELDS uses template ID {parts[1]} twice"
+            )
+        template_ids.add(parts[1])
+        mappings.append(CustomFieldMapping(parts[0], parts[1], transform))
+    return mappings
 
 
 def env_list(name: str) -> List[str]:

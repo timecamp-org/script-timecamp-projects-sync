@@ -32,17 +32,19 @@ TimeCamp time with HubSpot records:
   the HubSpot record ID. This is the recommended join key.
 - `GET /entries` returns `task_note` with every time entry. With
   `HUBSPOT_DESCRIPTION_PROPERTIES` set, the note holds one
-  `property_name: value` line per property, for example:
+  `Label: value` line per property, for example:
 
   ```text
   HubSpot properties:
-  hs_object_id: 12345678901
-  project_url: https://example.com/projects/abc
+  Record ID: 12345678901
+  Project URL: https://example.com/projects/abc
   ```
 
-  Lines use internal property names, so renaming a property label in HubSpot
-  does not change the note. A property that becomes empty is removed from
-  the note on the next sync.
+  Lines use the property labels shown in HubSpot. A property without a label
+  uses its internal name. Renaming a label in HubSpot changes the note on the
+  next sync, so a report that parses the note should not rely on labels
+  staying the same. A property that becomes empty is removed from the note on
+  the next sync.
 
 Custom field values are not returned by these public endpoints.
 
@@ -61,7 +63,7 @@ the `TIMECAMP_TASK_ID` task and its HubSpot owner is assigned to it.
 | `HUBSPOT_PIPELINE_IDS` | all pipelines | Comma-separated pipeline IDs to import |
 | `HUBSPOT_ARCHIVED_STAGE_IDS` | none | Comma-separated stage IDs whose records are archived in TimeCamp |
 | `HUBSPOT_USER_PROPERTIES` | `hubspot_owner_id` | Comma-separated user properties to assign; set empty to skip users |
-| `HUBSPOT_CUSTOM_FIELDS` | none | `property:template_id` pairs copied to TimeCamp custom fields |
+| `HUBSPOT_CUSTOM_FIELDS` | none | `property:template_id[:transform]` items copied to TimeCamp custom fields, see below |
 | `HUBSPOT_DESCRIPTION_PROPERTIES` | none | Properties written to the task note, updated when they change |
 | `HUBSPOT_PIPELINE_PROPERTY` | `pipeline` for deals, else `hs_pipeline` | Only for objects with other property names |
 | `HUBSPOT_STAGE_PROPERTY` | `dealstage` for deals, else `hs_pipeline_stage` | Only for objects with other property names |
@@ -86,7 +88,8 @@ HUBSPOT_NAME_PROPERTY=project_name
 HUBSPOT_PIPELINE_IDS=11111111,22222222
 HUBSPOT_ARCHIVED_STAGE_IDS=33333333,44444444
 HUBSPOT_USER_PROPERTIES=hubspot_owner_id,project_manager,project_team
-HUBSPOT_CUSTOM_FIELDS=hs_object_id:<template id>,project_url:<template id>
+HUBSPOT_CUSTOM_FIELDS=hs_object_id:<template id>,project_url:<template id>:url_id
+HUBSPOT_DESCRIPTION_PROPERTIES=hs_object_id,project_url
 TIMECAMP_TASK_ID=<TimeCamp task ID>
 TIMECAMP_STRICT_USER_SYNC=true
 ```
@@ -96,6 +99,22 @@ their template IDs. The `GET /v3/custom-fields/template/list` TimeCamp API
 endpoint lists all templates with their IDs. The
 custom object type ID is shown in the HubSpot URL of the object's records page
 (`/objects/2-12345678/`).
+
+In this example the record ID goes to one custom field and the ID taken from
+the project link to the other, while the note keeps the full link.
+
+### Custom field transforms
+
+An optional third part of a `HUBSPOT_CUSTOM_FIELDS` item changes the value
+before it is written:
+
+| Transform | Result |
+| --- | --- |
+| `url_id` | Last path segment of a URL, for example `abc123` from `https://app.example.com/t/abc123`. Query and fragment are ignored. A value that is not a URL is kept as it is. |
+
+One property can fill several custom fields, for example the full link in
+one field and its ID in another:
+`project_url:<template id>,project_url:<template id>:url_id`.
 
 ## Finding IDs
 

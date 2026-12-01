@@ -5,12 +5,15 @@ from contextlib import redirect_stdout
 from unittest.mock import patch
 
 from fetch_hubspot import (
+    CustomFieldMapping,
     HubSpotApiError,
     HubSpotClient,
     HubSpotFetcher,
+    build_description,
     build_owner_index,
     parse_custom_field_mapping,
     split_multi_value,
+    url_id,
 )
 
 CUSTOM_OBJECT_ENV = {
@@ -21,7 +24,9 @@ CUSTOM_OBJECT_ENV = {
     "HUBSPOT_USER_PROPERTIES": (
         "hubspot_owner_id,project_manager,project_team"
     ),
-    "HUBSPOT_CUSTOM_FIELDS": "hs_object_id:101,project_url:102",
+    "HUBSPOT_CUSTOM_FIELDS": (
+        "hs_object_id:101,project_url:102,project_url:103:url_id"
+    ),
     "HUBSPOT_DESCRIPTION_PROPERTIES": "hs_object_id,project_url",
 }
 
@@ -165,11 +170,12 @@ class HubSpotFetcherTest(unittest.TestCase):
                     "custom_fields": {
                         "101": "501",
                         "102": "https://example.com/projects/abc",
+                        "103": "abc",
                     },
                     "description": (
                         "HubSpot properties:\n"
-                        "hs_object_id: 501\n"
-                        "project_url: https://example.com/projects/abc"
+                        "Record ID: 501\n"
+                        "Project URL: https://example.com/projects/abc"
                     ),
                 },
                 {
@@ -178,7 +184,7 @@ class HubSpotFetcherTest(unittest.TestCase):
                     "external_task_id": "hubspot_504",
                     "parent_id": 0,
                     "custom_fields": {"101": "504"},
-                    "description": "HubSpot properties:\nhs_object_id: 504",
+                    "description": "HubSpot properties:\nRecord ID: 504",
                 },
             ],
         )
@@ -321,13 +327,55 @@ class HelperTest(unittest.TestCase):
 
     def test_parse_custom_field_mapping(self):
         self.assertEqual(
-            parse_custom_field_mapping(" hs_object_id:1 , url:22 ,"),
-            {"hs_object_id": "1", "url": "22"},
+            parse_custom_field_mapping(
+                " hs_object_id:1 , url:22 , url:23 : url_id ,"
+            ),
+            [
+                CustomFieldMapping("hs_object_id", "1"),
+                CustomFieldMapping("url", "22"),
+                CustomFieldMapping("url", "23", "url_id"),
+            ],
         )
-        self.assertEqual(parse_custom_field_mapping(""), {})
-        for invalid in ("hs_object_id", "hs_object_id:abc", ":12"):
-            with self.assertRaises(ValueError):
+        self.assertEqual(parse_custom_field_mapping(""), [])
+        for invalid in (
+            "hs_object_id",
+            "hs_object_id:abc",
+            ":12",
+            "url:1:unknown",
+            "url:1:url_id:extra",
+            "a:1,b:1",
+        ):
+            with self.subTest(invalid=invalid), self.assertRaises(ValueError):
                 parse_custom_field_mapping(invalid)
+
+    def test_url_id_returns_last_path_segment(self):
+        self.assertEqual(url_id("https://app.example.com/t/abc123"), "abc123")
+        self.assertEqual(
+            url_id("https://app.example.com/t/9001/PROJ-12/?view=1#c"),
+            "PROJ-12",
+        )
+        # Values that are not URLs are kept as they are.
+        self.assertEqual(url_id("abc123"), "abc123")
+        self.assertEqual(
+            url_id("https://app.example.com/"),
+            "https://app.example.com/",
+        )
+
+    def test_custom_field_mapping_skips_empty_values(self):
+        mapping = CustomFieldMapping("url", "1", "url_id")
+        self.assertEqual(mapping.value({"url": " "}), "")
+        self.assertEqual(mapping.value({}), "")
+
+    def test_description_uses_labels_and_falls_back_to_names(self):
+        self.assertEqual(
+            build_description(
+                {"a": "1", "b": " 2 ", "c": "", "d": "4"},
+                ["a", "b", "c", "d"],
+                {"a": "Label A", "b": "", "d": "Label D"},
+            ),
+            "HubSpot properties:\nLabel A: 1\nb: 2\nLabel D: 4",
+        )
+        self.assertEqual(build_description({"a": None}, ["a"], {}), "")
 
 
 class FakeResponse:
