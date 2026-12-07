@@ -504,14 +504,11 @@ def build_description(
     name is used when a property has no label.
     """
     labels = labels or {}
-    lines = [
+    return "\n".join(
         f"{labels.get(name) or name}: {str(properties[name]).strip()}"
         for name in description_properties
         if str(properties.get(name) or "").strip()
-    ]
-    if not lines:
-        return ""
-    return "HubSpot properties:\n" + "\n".join(lines)
+    )
 
 
 def parse_custom_field_mapping(raw_value: str) -> List[CustomFieldMapping]:

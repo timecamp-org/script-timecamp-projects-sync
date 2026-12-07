@@ -173,7 +173,6 @@ class HubSpotFetcherTest(unittest.TestCase):
                         "103": "abc",
                     },
                     "description": (
-                        "HubSpot properties:\n"
                         "Record ID: 501\n"
                         "Project URL: https://example.com/projects/abc"
                     ),
@@ -184,7 +183,7 @@ class HubSpotFetcherTest(unittest.TestCase):
                     "external_task_id": "hubspot_504",
                     "parent_id": 0,
                     "custom_fields": {"101": "504"},
-                    "description": "HubSpot properties:\nRecord ID: 504",
+                    "description": "Record ID: 504",
                 },
             ],
         )
@@ -373,7 +372,7 @@ class HelperTest(unittest.TestCase):
                 ["a", "b", "c", "d"],
                 {"a": "Label A", "b": "", "d": "Label D"},
             ),
-            "HubSpot properties:\nLabel A: 1\nb: 2\nLabel D: 4",
+            "Label A: 1\nb: 2\nLabel D: 4",
         )
         self.assertEqual(build_description({"a": None}, ["a"], {}), "")
 

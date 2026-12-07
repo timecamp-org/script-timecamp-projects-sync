@@ -35,7 +35,6 @@ TimeCamp time with HubSpot records:
   `Label: value` line per property, for example:
 
   ```text
-  HubSpot properties:
   Record ID: 12345678901
   Project URL: https://example.com/projects/abc
   ```
