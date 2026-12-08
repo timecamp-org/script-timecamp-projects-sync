@@ -1,6 +1,6 @@
 import argparse
-import os
 import json
+import os
 from datetime import datetime
 from pathlib import Path
 from time import perf_counter
@@ -15,8 +15,10 @@ from src.assigned_users import (
     get_task_assigned_users,
     sync_users_to_task,
 )
+from src.console import make_output_unicode_safe
 from src.custom_fields import (
     get_task_custom_fields,
+    internal_project_custom_field_values,
     sync_custom_fields_to_task,
 )
 from src.mandatory_tags import (
@@ -46,11 +48,14 @@ TIMECAMP_MANDATORY_TAG_CACHE_FILE = os.getenv(
 )
 
 DEFAULT_TASKS_FILE = "tasks.json"
+ALWAYS_MANAGED_EXTERNAL_ID_PREFIXES = ("sync_", "clickup_")
+SOURCE_SCOPED_EXTERNAL_ID_PREFIXES = ("hubspot_",)
 DEFAULT_HIERARCHY_PREVIEW_LIMIT = 50
 TASK_PROGRESS_LOG_INTERVAL = 100
 DEFAULT_SYNC_ACTIONS = {
     "tasks",
     "names",
+    "notes",
     "estimates",
     "archive",
     "tags",
@@ -61,6 +66,7 @@ DEFAULT_SYNC_ACTIONS = {
 SYNC_ACTION_ORDER = (
     "tasks",
     "names",
+    "notes",
     "estimates",
     "tags",
     "mandatory_tags",
@@ -71,6 +77,7 @@ SYNC_ACTION_ORDER = (
 SYNC_ACTION_DESCRIPTIONS = {
     "tasks": "Create missing TimeCamp tasks",
     "names": "Update changed TimeCamp task names",
+    "notes": "Update changed TimeCamp task notes from source descriptions",
     "estimates": "Sync source estimates to TimeCamp task hour budgets",
     "tags": "Create or restore mandatory tag lists and tags",
     "mandatory_tags": "Assign mandatory tags to TimeCamp tasks",
@@ -84,6 +91,10 @@ SYNC_ACTION_ALIASES = {
     "name": "names",
     "task_names": "names",
     "rename_tasks": "names",
+    "note": "notes",
+    "task_notes": "notes",
+    "description": "notes",
+    "descriptions": "notes",
     "estimate": "estimates",
     "task_estimates": "estimates",
     "budgets": "estimates",
@@ -319,15 +330,20 @@ def record_mandatory_tag_cache_entry(
     }
 
 
-def load_internal_project_tag_assignments(client, parent_id):
-    assignments_by_task_id = {}
+def iter_internal_projects(client, parent_id, status, include):
+    """Yield (task id, project) for direct children of a TimeCamp task.
+
+    Uses TimeCamp's internal paginated projects endpoint, which returns the
+    requested extra data (tags, custom fields) for a whole page of tasks in one
+    request.
+    """
     page = 1
 
     while True:
         response = client.get_internal_projects(
             parent_id=parent_id,
-            status="active",
-            include=["tags"],
+            status=status,
+            include=include,
             page=page,
         )
         projects = response.get("data", [])
@@ -345,9 +361,7 @@ def load_internal_project_tag_assignments(client, parent_id):
             if task_id is None:
                 continue
 
-            assignments_by_task_id[str(task_id)] = internal_project_tag_assignments(
-                project
-            )
+            yield str(task_id), project
 
         pagination = response.get("pagination", {})
         if not isinstance(pagination, dict):
@@ -359,7 +373,69 @@ def load_internal_project_tag_assignments(client, parent_id):
 
         page += 1
 
-    return assignments_by_task_id
+
+def load_internal_project_tag_assignments(client, parent_id):
+    return {
+        task_id: internal_project_tag_assignments(project)
+        for task_id, project in iter_internal_projects(
+            client,
+            parent_id,
+            status="active",
+            include=["tags"],
+        )
+    }
+
+
+def load_internal_project_custom_field_values(client, parent_id):
+    # status=all also covers tasks restored earlier in the same run.
+    return {
+        task_id: internal_project_custom_field_values(project)
+        for task_id, project in iter_internal_projects(
+            client,
+            parent_id,
+            status="all",
+            include=["custom_fields"],
+        )
+    }
+
+
+def get_current_custom_field_values(
+    client,
+    timecamp_task,
+    custom_field_values_by_parent,
+):
+    """Return current custom field values of an existing TimeCamp task.
+
+    Values are loaded once per parent task and reused for its siblings. Returns
+    None when they cannot be read, so the caller writes every value instead.
+    """
+    if not callable(getattr(client, "get_internal_projects", None)):
+        return None
+
+    parent_id = timecamp_task.get("parent_id")
+    if parent_id is None:
+        return None
+
+    parent_key = str(parent_id)
+    if parent_key not in custom_field_values_by_parent:
+        try:
+            custom_field_values_by_parent[parent_key] = (
+                load_internal_project_custom_field_values(client, parent_id)
+            )
+        except TimeCampRateLimitError:
+            raise
+        except Exception as e:
+            print(
+                "Warning: could not read current custom field values below "
+                f"TimeCamp task {parent_key}, writing all values instead: {e}"
+            )
+            custom_field_values_by_parent[parent_key] = None
+
+    parent_values = custom_field_values_by_parent[parent_key]
+    if parent_values is None:
+        return None
+
+    return parent_values.get(str(timecamp_task.get("task_id")))
 
 
 def internal_project_tag_assignments(project):
@@ -462,6 +538,19 @@ def timecamp_name_matches(timecamp_task, source_name):
     )
 
 
+def normalize_task_note(note):
+    """Return a note in the form used to compare source and TimeCamp notes."""
+    if note is None:
+        return ""
+    return str(note).replace("\r\n", "\n").replace("\r", "\n").strip()
+
+
+def timecamp_note_matches(timecamp_task, source_description):
+    return normalize_task_note(timecamp_task.get("note")) == normalize_task_note(
+        source_description
+    )
+
+
 def timecamp_task_is_archived(timecamp_task):
     archived = timecamp_task.get("archived")
     parsed_archived = _int_or_none(archived)
@@ -558,6 +647,21 @@ def get_source_external_task_id(task):
 
     return f"sync_{task_id}"
 
+def get_managed_external_id_prefixes(source_external_ids):
+    """Return external ID prefixes whose TimeCamp tasks this sync manages.
+
+    Managed tasks that are missing from the source are archived. Prefixes in
+    SOURCE_SCOPED_EXTERNAL_ID_PREFIXES are managed only when the source data
+    contains that prefix, so syncing one source never archives the tasks of
+    another source in the same TimeCamp account.
+    """
+    prefixes = list(ALWAYS_MANAGED_EXTERNAL_ID_PREFIXES)
+    for prefix in SOURCE_SCOPED_EXTERNAL_ID_PREFIXES:
+        if any(external_id.startswith(prefix) for external_id in source_external_ids):
+            prefixes.append(prefix)
+    return tuple(prefixes)
+
+
 def load_tasks_from_json(filename=DEFAULT_TASKS_FILE):
     """Load hierarchical tasks from JSON file"""
     try:
@@ -635,12 +739,16 @@ def sync_hierarchical_tasks_to_timecamp(
         for task in azure_tasks
     }
     
+    managed_external_id_prefixes = get_managed_external_id_prefixes(
+        source_external_ids
+    )
+
     # Create mapping of existing TimeCamp tasks by external_task_id
     timecamp_tasks_map = {}
     for entry in timecamp_entries:
         external_id = entry.get('external_task_id')
         if external_id and (
-            external_id.startswith(('sync_', 'clickup_'))
+            external_id.startswith(managed_external_id_prefixes)
             or external_id in source_external_ids
         ):
             current_entry = timecamp_tasks_map.get(external_id)
@@ -676,10 +784,14 @@ def sync_hierarchical_tasks_to_timecamp(
     skipped_user_sync_no_users = 0
     user_assignment_errors = 0
     assigned_custom_fields = 0
+    custom_fields_current = 0
     custom_field_assignment_errors = 0
     names_updated = 0
     names_current = 0
     name_errors = 0
+    notes_updated = 0
+    notes_current = 0
+    note_errors = 0
     estimates_updated = 0
     estimates_current = 0
     estimate_errors = 0
@@ -740,6 +852,21 @@ def sync_hierarchical_tasks_to_timecamp(
             )
         )
         print(f"- Task name updates needed: {name_update_candidate_count}")
+
+    if "notes" in enabled_actions:
+        note_update_candidate_count = sum(
+            1
+            for task in azure_tasks_sorted
+            if (
+                get_source_task_description(task) is not None
+                and get_source_external_task_id(task) in timecamp_tasks_map
+                and not timecamp_note_matches(
+                    timecamp_tasks_map[get_source_external_task_id(task)],
+                    get_source_task_description(task),
+                )
+            )
+        )
+        print(f"- Task note updates needed: {note_update_candidate_count}")
 
     if "estimates" in enabled_actions:
         estimated_source_task_count = sum(
@@ -804,6 +931,7 @@ def sync_hierarchical_tasks_to_timecamp(
     print("Processing tasks in hierarchy order...")
     task_loop_started_at = perf_counter()
     internal_project_tag_assignments_by_parent = {}
+    custom_field_values_by_parent = {}
     
     # Process all tasks in hierarchy order
     def log_task_progress(processed_count):
@@ -827,6 +955,12 @@ def sync_hierarchical_tasks_to_timecamp(
                     f"names_updated={names_updated}, "
                     f"names_current={names_current}, "
                 )
+            note_progress = ""
+            if "notes" in enabled_actions:
+                note_progress = (
+                    f"notes_updated={notes_updated}, "
+                    f"notes_current={notes_current}, "
+                )
             archive_progress = ""
             if "archive" in enabled_actions:
                 archive_progress = f"restored={restored_tasks}, "
@@ -835,6 +969,7 @@ def sync_hierarchical_tasks_to_timecamp(
                 f"created={created_tasks}, existing={existing_tasks}, "
                 f"missing_skipped={skipped_missing_tasks}, "
                 f"{name_progress}"
+                f"{note_progress}"
                 f"{estimate_progress}"
                 f"{archive_progress}"
                 f"mandatory_tags={assigned_mandatory_tags}, "
@@ -842,6 +977,7 @@ def sync_hierarchical_tasks_to_timecamp(
                 f"users_assigned={assigned_users_count}, "
                 f"users_unassigned={unassigned_users_count}, "
                 f"custom_fields={assigned_custom_fields}, "
+                f"custom_fields_current={custom_fields_current}, "
                 f"api_calls={api_calls}, "
                 f"elapsed={format_seconds(perf_counter() - task_loop_started_at)}"
             )
@@ -849,6 +985,7 @@ def sync_hierarchical_tasks_to_timecamp(
     for processed_count, task in enumerate(azure_tasks_sorted, start=1):
         external_id = get_source_external_task_id(task)
         active_external_ids.add(external_id)
+        task_created = False
 
         if external_id not in timecamp_tasks_map:
             if "tasks" not in enabled_actions:
@@ -886,6 +1023,7 @@ def sync_hierarchical_tasks_to_timecamp(
                 new_task.setdefault("users", {})
                 new_task["name"] = timecamp_name
                 timecamp_tasks_map[external_id] = new_task
+                task_created = True
                 created_tasks += 1
             except Exception as e:
                 if isinstance(e, TimeCampRateLimitError):
@@ -932,6 +1070,29 @@ def sync_hierarchical_tasks_to_timecamp(
                     stop_on_rate_limit(e)
                 name_errors += 1
                 print(f"Error syncing name for task {task['name']}: {e}")
+
+        source_description = get_source_task_description(task)
+        if (
+            "notes" in enabled_actions
+            and not task_created
+            and source_description is not None
+        ):
+            try:
+                timecamp_task = timecamp_tasks_map[external_id]
+                if timecamp_note_matches(timecamp_task, source_description):
+                    notes_current += 1
+                else:
+                    client.update_task_note(
+                        timecamp_task["task_id"],
+                        source_description,
+                    )
+                    timecamp_task["note"] = source_description
+                    notes_updated += 1
+            except Exception as e:
+                if isinstance(e, TimeCampRateLimitError):
+                    stop_on_rate_limit(e)
+                note_errors += 1
+                print(f"Error syncing note for task {task['name']}: {e}")
 
         if "estimates" in enabled_actions:
             try:
@@ -1047,12 +1208,21 @@ def sync_hierarchical_tasks_to_timecamp(
 
         if "custom_fields" in enabled_actions and get_task_custom_fields(task):
             try:
+                current_custom_field_values = None
+                if not task_created:
+                    current_custom_field_values = get_current_custom_field_values(
+                        client,
+                        timecamp_tasks_map[external_id],
+                        custom_field_values_by_parent,
+                    )
                 custom_field_result = sync_custom_fields_to_task(
                     client=client,
                     timecamp_task_id=source_to_timecamp_map[task["task_id"]],
                     source_task=task,
+                    current_values=current_custom_field_values,
                 )
                 assigned_custom_fields += custom_field_result.assigned
+                custom_fields_current += custom_field_result.current
             except Exception as e:
                 if isinstance(e, TimeCampRateLimitError):
                     stop_on_rate_limit(e)
@@ -1128,6 +1298,11 @@ def sync_hierarchical_tasks_to_timecamp(
         print(f"- Names already current: {names_current}")
         if name_errors:
             print(f"- Name sync errors: {name_errors}")
+    if "notes" in enabled_actions:
+        print(f"- Notes updated: {notes_updated}")
+        print(f"- Notes already current: {notes_current}")
+        if note_errors:
+            print(f"- Note sync errors: {note_errors}")
     if "estimates" in enabled_actions:
         print(f"- Estimates updated: {estimates_updated}")
         print(f"- Estimates already current: {estimates_current}")
@@ -1149,6 +1324,7 @@ def sync_hierarchical_tasks_to_timecamp(
         print(f"- User assignment errors: {user_assignment_errors}")
     if "custom_fields" in enabled_actions:
         print(f"- Custom fields assigned/updated: {assigned_custom_fields}")
+        print(f"- Custom fields already current: {custom_fields_current}")
     if custom_field_assignment_errors:
         print(f"- Custom field assignment errors: {custom_field_assignment_errors}")
     print(f"- Total processed: {len(azure_tasks_sorted)} tasks")
@@ -1275,6 +1451,7 @@ def parse_args(argv=None):
 
 
 def main(argv=None):
+    make_output_unicode_safe()
     args = parse_args(argv)
 
     print(f"Starting hierarchical task sync to TimeCamp at {datetime.now()}")

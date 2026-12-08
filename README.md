@@ -45,7 +45,7 @@ consumed by `sync_projects.py`:
     "name": "Build reporting dashboard",
     "task_id": "project_42",
     "parent_id": "client_acme",
-    "description": "Optional description stored as the TimeCamp task note on creation",
+    "description": "Optional description kept in sync with the TimeCamp task note",
     "restore_if_archived": true,
     "original_estimate_seconds": 7200,
     "mandatory_tags": {
@@ -76,11 +76,18 @@ it is still active in the source. If TimeCamp has an active and an archived
 task with the same external ID, the sync uses the active task.
 
 `custom_fields` maps TimeCamp custom field template ids to values. During sync
-the engine assigns each value with
-`POST /v3/custom-fields/{template_id}/assign/{task_id}`.
+the engine reads the current values of existing tasks in bulk, one request per
+25 tasks below the same parent, and writes only values that differ with
+`POST /v3/custom-fields/{template_id}/assign/{task_id}`. New tasks get all
+values without a read. When current values cannot be read, every value is
+written.
 
 `description` is optional. When a missing task is created, its value is sent
-to TimeCamp as the task `note`.
+to TimeCamp as the task `note`. The `notes` action then keeps the note equal to
+`description` on every sync: it compares the note already returned by the bulk
+task request (ignoring line ending differences and surrounding whitespace) and
+updates only notes that differ. Manual edits of such a note are overwritten.
+Notes of tasks without `description` are never changed.
 
 Set `TIMECAMP_TASK_ID` to import tasks below a specific TimeCamp parent. When
 configured, existing-task matching, updates, restoration, and archiving are
@@ -95,9 +102,9 @@ Configure `CLICKUP_OAUTH_ACCESS_TOKEN` and the ClickUp hierarchy in `.env`.
 that hold the projects. Tasks directly in that List become a flat set of TimeCamp projects; ClickUp
 subtasks are omitted. Optionally set `CLICKUP_DESCRIPTION_CUSTOM_FIELDS` to a
 comma-separated list of exact custom-field names or IDs. There is no limit on
-the number of configured fields. Their values are copied into each newly
-created TimeCamp project's description; without this variable, no custom
-fields are added to the description.
+the number of configured fields. Their values are copied into the TimeCamp
+project's note and kept up to date by the `notes` sync action; without this
+variable, no custom fields are added and existing notes are not changed.
 
 ```dotenv
 CLICKUP_DESCRIPTION_CUSTOM_FIELDS=Project code,Billing type,custom_field_id
@@ -107,6 +114,23 @@ CLICKUP_DESCRIPTION_CUSTOM_FIELDS=Project code,Billing type,custom_field_id
 python3 fetch_clickup.py --output tasks.json
 python3 sync_projects.py --input tasks.json
 ```
+
+### HubSpot → TimeCamp Synchronization
+
+The fetcher only reads from HubSpot. Set `HUBSPOT_ACCESS_TOKEN`,
+`HUBSPOT_OBJECT_TYPE` (for example `deals` or a custom object type ID such as
+`2-12345678`), and `TIMECAMP_TASK_ID`. With only these three settings, every
+record becomes a TimeCamp task below the `TIMECAMP_TASK_ID` task and its
+HubSpot owner is assigned by email. Optional settings filter pipelines,
+archive tasks in selected stages, assign users from more properties, and copy
+properties to custom fields.
+
+```bash
+python3 fetch_hubspot.py && python3 sync_projects.py
+```
+
+See [`docs/hubspot.md`](docs/hubspot.md) for all settings, the required
+private app scopes, and scheduled polling.
 
 ### Harvest ↔ TimeCamp Synchronization
 
@@ -269,10 +293,11 @@ Set `TIMECAMP_SYNC_ACTIONS` to a comma-separated list to run only selected actio
 TIMECAMP_SYNC_ACTIONS=tags,mandatory_tags,users uv run --env-file .env --with-requirements requirements.txt python sync_projects.py
 ```
 
-Available actions are `tasks`, `names`, `estimates`, `archive`, `tags`,
-`mandatory_tags`, and `users`. The `names` action updates a TimeCamp task only
-when its name differs from the source name. The `estimates` action copies non-null
-`original_estimate_seconds` values to TimeCamp task hour budgets. Both actions
+Available actions are `tasks`, `names`, `notes`, `estimates`, `archive`,
+`tags`, `mandatory_tags`, `users`, and `custom_fields`. The `names` action
+updates a TimeCamp task only when its name differs from the source name. The
+`notes` action does the same for task notes of tasks with a `description`. The `estimates` action copies non-null
+`original_estimate_seconds` values to TimeCamp task hour budgets. These actions
 compare against data already returned by the bulk task request and only send
 updates for changed values.
 

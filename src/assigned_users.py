@@ -3,7 +3,6 @@ from typing import Any, Dict, Iterable, List, Optional, Tuple
 
 from .timecamp_client import TimeCampClient
 
-
 DEFAULT_ASSIGN_ROLE_ID = 3
 
 
@@ -48,6 +47,9 @@ def build_assigned_user_sync_result(
 ) -> AssignedUserSyncResult:
     users_by_email, users_by_username = _load_timecamp_users(client)
 
+    # Count tasks per missing user, so each user is reported once even when
+    # assigned to thousands of tasks.
+    missing_user_task_counts: Dict[Tuple[str, str], int] = {}
     for task in tasks:
         for user in get_task_assigned_users(task).values():
             user_id, match_type = resolve_timecamp_user_id(
@@ -58,12 +60,20 @@ def build_assigned_user_sync_result(
             if user_id is not None:
                 continue
 
-            email = user.get("email") or "(no email)"
-            username = user.get("username") or "(no username)"
-            print(
-                "Warning: TimeCamp user not found for "
-                f"email={email}, username={username}"
+            key = (
+                user.get("email") or "(no email)",
+                user.get("username") or "(no username)",
             )
+            missing_user_task_counts[key] = (
+                missing_user_task_counts.get(key, 0) + 1
+            )
+
+    for (email, username), task_count in missing_user_task_counts.items():
+        print(
+            "Warning: TimeCamp user not found for "
+            f"email={email}, username={username} "
+            f"(skipped on {task_count} task(s))"
+        )
 
     return AssignedUserSyncResult(
         users_by_email=users_by_email,
